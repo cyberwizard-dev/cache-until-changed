@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.3.2] - 2026-11-27
+
+- Combined global versions, scoped versions and scope definitions into one indexed lookup for all watched tables.
+
 ## [1.3.1] - 2026-11-27
 
 - Scoped versioning now falls back to global counters for watched tables without matching scoped triggers, supporting mixed tenant/shared dependencies.

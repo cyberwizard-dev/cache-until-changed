@@ -189,17 +189,24 @@ final class PendingCache
             $scopeDefinitionKey = $this->scope === null ? null : $this->scopeDefinitionKey();
             $scopeKeys = $this->scope === null ? ['*'] : ['*', $scopeKey, $scopeDefinitionKey];
             $tables = array_keys($this->sources);
-            $rows = $db->table('cache_until_changed_versions')
-                ->whereIn('table_name', $tables)
-                ->whereIn('scope_key', $scopeKeys)
+            $versionQuery = $db->table('cache_until_changed_versions')->whereIn('table_name', $tables);
+
+            if ($this->scope === null) {
+                $versionQuery->where('scope_key', '*');
+            } else {
+                $versionQuery->where(function ($query) use ($scopeKeys): void {
+                    $query->whereIn('scope_key', $scopeKeys)->orWhere('scope_key', 'like', '@scope:%');
+                });
+            }
+
+            $rows = $versionQuery
                 ->get(['table_name', 'scope_key', 'version', 'changed_at'])
                 ->keyBy(fn (object $row): string => $row->table_name.'|'.$row->scope_key);
             $definitions = $this->scope === null
                 ? collect()
-                : $db->table('cache_until_changed_versions')
-                    ->whereIn('table_name', $tables)
-                    ->where('scope_key', 'like', '@scope:%')
-                    ->pluck('scope_key', 'table_name');
+                : $rows->filter(fn (object $row): bool => str_starts_with($row->scope_key, '@scope:'))
+                    ->keyBy('table_name')
+                    ->map(fn (object $row): string => $row->scope_key);
             $scopedTables = [];
 
             foreach ($tables as $table) {
