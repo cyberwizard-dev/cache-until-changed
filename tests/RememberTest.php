@@ -256,14 +256,24 @@ class RememberTest extends TestCase
 
 
 
-    public function test_scoped_versioning_requires_matching_scoped_triggers(): void
+    public function test_scoped_cache_falls_back_to_global_tracking_for_tables_without_scoped_triggers(): void
     {
         $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits']])->assertExitCode(0);
+        $pending = CacheUntilChanged::watch('visits')->scope('team_id', 1)->key('global-fallback')->versioned();
+
+        $this->assertSame(1, $pending->remember(fn (): int => DB::table('visits')->where('team_id', 1)->count()));
+        DB::table('visits')->insert(['team_id' => 2, 'created_at' => now(), 'updated_at' => now()]);
+        $this->assertSame(1, $pending->remember(fn (): int => DB::table('visits')->where('team_id', 1)->count()));
+    }
+
+    public function test_scoped_versioning_rejects_a_different_installed_scope_definition(): void
+    {
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits'], '--scope' => 'team_id'])->assertExitCode(0);
 
         $this->expectException(LogicException::class);
-        $this->expectExceptionMessage('Scoped version tracking is not installed for: visits');
+        $this->expectExceptionMessage('does not match the requested scope columns');
 
-        CacheUntilChanged::watch('visits')->scope('team_id', 1)->key('uninstalled-scope')->versioned()->fingerprint();
+        CacheUntilChanged::watch('visits')->scope('changed_at', null)->key('mismatched-scope')->versioned()->fingerprint();
     }
 
 
@@ -305,6 +315,30 @@ class RememberTest extends TestCase
         $this->assertSame([1 => 1, 2 => 2], $calls);
     }
 
+
+    public function test_scoped_and_global_tables_can_be_watched_together(): void
+    {
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits'], '--scope' => 'team_id'])->assertExitCode(0);
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['people']])->assertExitCode(0);
+        $pending = CacheUntilChanged::watch('visits', 'people')->scope('team_id', 1)->key('mixed-scope')->versioned();
+        $calls = 0;
+        $read = function () use ($pending, &$calls): int {
+            return $pending->remember(function () use (&$calls): int {
+                $calls++;
+
+                return DB::table('visits')->where('team_id', 1)->count() + DB::table('people')->count();
+            });
+        };
+
+        $this->assertSame(1, $read());
+        DB::table('visits')->insert(['team_id' => 2, 'created_at' => now(), 'updated_at' => now()]);
+        $this->assertSame(1, $read());
+        $this->assertSame(1, $calls);
+
+        DB::table('people')->insert(['name' => 'Ada', 'created_at' => now(), 'updated_at' => now()]);
+        $this->assertSame(2, $read());
+        $this->assertSame(2, $calls);
+    }
 
     public function test_scoped_version_keys_preserve_case_sensitive_string_values(): void
     {
@@ -370,7 +404,7 @@ class RememberTest extends TestCase
     public function test_versioned_tracking_requires_every_table_to_be_registered(): void
     {
         $this->expectException(\LogicException::class);
-        $this->expectExceptionMessage('Global version tracking is not installed for: visits');
+        $this->expectExceptionMessage('Version tracking is not installed for: visits');
 
         CacheUntilChanged::watch('visits')->key('missing-version')->versioned()->fingerprint();
     }

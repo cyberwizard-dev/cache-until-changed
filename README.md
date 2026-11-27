@@ -134,7 +134,7 @@ CacheUntilChanged::watchQuery('users', fn ($query, $businessId) => $query
 
 The query closure receives a query builder for the named table and the scope value. For compound scopes it receives an associative array of column/value pairs. The scope is not automatically applied to a `watchQuery()` source. The timestamp column is qualified with the source table unless explicitly overridden.
 
-With `versioned()`, triggers track the named tables themselves. The query closure is not run for version validation. Without `scope()`, changes anywhere in each watched table invalidate the result. With `scope()`, ordinary watched tables use matching scoped counters. A `watchQuery()` source remains globally versioned because its join predicate cannot be inferred by database triggers; install global triggers for that source and scoped triggers for the directly scoped tables.
+With `versioned()`, triggers track the named tables themselves. The query closure is not run for version validation. Without `scope()`, changes anywhere in each watched table invalidate the result. With `scope()`, a watched table uses a scoped counter when matching scoped triggers are installed for that table; otherwise it safely falls back to that table’s global counter. This allows one cache to watch tenant-owned tables alongside shared tables such as `users`. A `watchQuery()` source remains globally versioned because its join predicate cannot be inferred by database triggers; install global triggers for that source and scoped triggers for directly scoped tables.
 
 ## Cache keys
 

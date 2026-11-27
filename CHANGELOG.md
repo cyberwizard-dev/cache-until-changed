@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.1] - 2026-11-27
+
+- Scoped versioning now falls back to global counters for watched tables without matching scoped triggers, supporting mixed tenant/shared dependencies.
+- Detects conflicting installed scope definitions and adds regression coverage for mixed scoped/global watches.
+
 ## [1.3.0] - 2026-11-27
 
 - Added scoped version counters for tenant and compound-scope cache invalidation.

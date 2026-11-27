@@ -188,27 +188,47 @@ final class PendingCache
             $scopeKey = $this->scope === null ? '*' : $this->scopeKey();
             $scopeDefinitionKey = $this->scope === null ? null : $this->scopeDefinitionKey();
             $scopeKeys = $this->scope === null ? ['*'] : ['*', $scopeKey, $scopeDefinitionKey];
+            $tables = array_keys($this->sources);
             $rows = $db->table('cache_until_changed_versions')
-                ->whereIn('table_name', array_keys($this->sources))
+                ->whereIn('table_name', $tables)
                 ->whereIn('scope_key', $scopeKeys)
                 ->get(['table_name', 'scope_key', 'version', 'changed_at'])
                 ->keyBy(fn (object $row): string => $row->table_name.'|'.$row->scope_key);
+            $definitions = $this->scope === null
+                ? collect()
+                : $db->table('cache_until_changed_versions')
+                    ->whereIn('table_name', $tables)
+                    ->where('scope_key', 'like', '@scope:%')
+                    ->pluck('scope_key', 'table_name');
+            $scopedTables = [];
 
-            $missing = array_filter(array_keys($this->sources), function (string $table) use ($rows, $scopeDefinitionKey): bool {
-                $source = $this->sources[$table];
+            foreach ($tables as $table) {
+                $definition = $definitions->get($table);
 
-                return ! $rows->has($table.'|*') || ($scopeDefinitionKey !== null && $source['query'] === null && ! $rows->has($table.'|'.$scopeDefinitionKey));
+                if ($this->scope === null || $this->sources[$table]['query'] !== null || $definition === null) {
+                    $scopedTables[$table] = false;
+
+                    continue;
+                }
+
+                if ($definition !== $scopeDefinitionKey) {
+                    throw new LogicException("Scoped version definition for [{$table}] does not match the requested scope columns. Reinstall triggers with the matching --scope columns.");
+                }
+
+                $scopedTables[$table] = true;
+            }
+
+            $missing = array_filter($tables, function (string $table) use ($rows, $scopedTables, $scopeDefinitionKey): bool {
+                return ! $rows->has($table.'|*') || ($scopedTables[$table] && ! $rows->has($table.'|'.$scopeDefinitionKey));
             });
 
             if ($missing !== []) {
-                $target = $this->scope === null ? 'global' : 'scoped';
-
-                throw new LogicException(ucfirst($target).' version tracking is not installed for: '.implode(', ', $missing).'. Run cache-until-changed:install-triggers with matching --scope columns.');
+                throw new LogicException('Version tracking is not installed for: '.implode(', ', $missing).'. Run cache-until-changed:install-triggers.');
             }
 
-            return collect(array_keys($this->sources))
-                ->map(function (string $table) use ($rows, $scopeKey): array {
-                    $tableScopeKey = $this->scope === null || $this->sources[$table]['query'] !== null ? '*' : $scopeKey;
+            return collect($tables)
+                ->map(function (string $table) use ($rows, $scopeKey, $scopedTables): array {
+                    $tableScopeKey = $scopedTables[$table] ? $scopeKey : '*';
                     $row = $rows->get($table.'|'.$tableScopeKey);
 
                     return [
