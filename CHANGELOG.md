@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0] - 2026-11-27
+
+- Added opt-in `versioned()` fingerprints backed by database-maintained table versions.
+- Added a migration for the version table and an Artisan command to install MySQL/MariaDB and SQLite triggers.
+- Version validation now checks all watched tables with one compact indexed lookup and detects inserts, updates, deletes and bulk SQL.
+- Triggers increment versions for every affected row to guarantee that rapid writes are never missed.
+- Preserved the existing aggregate fingerprint as the default and fallback strategy.
+
+
 ## [1.1.0] - 2026-11-17
 
 - `checkEvery($seconds)` and the `check_every` config: reuse a fingerprint for a

@@ -41,6 +41,7 @@ final class PendingCache
         private readonly ?int $graceSeconds = null,
         private readonly ?int $lockSeconds = null,
         private readonly ?int $checkEverySeconds = null,
+        private readonly bool $versioned = false,
     ) {}
 
     /**
@@ -130,6 +131,15 @@ final class PendingCache
         return $this->with(checkEverySeconds: max(0, $seconds));
     }
 
+    /**
+     * Uses database-maintained table versions instead of scanning watched rows.
+     * Install triggers for every watched table with the package Artisan command.
+     */
+    public function versioned(): self
+    {
+        return $this->with(versioned: true);
+    }
+
     public function fingerprint(): Fingerprint
     {
         if ($this->sources === []) {
@@ -155,6 +165,26 @@ final class PendingCache
     private function fingerprintRows(): array
     {
         $db = $this->db();
+
+        if ($this->versioned) {
+            $rows = $db->table('cache_until_changed_versions')
+                ->whereIn('table_name', array_keys($this->sources))
+                ->get(['table_name', 'version', 'changed_at'])
+                ->keyBy('table_name');
+
+            $missing = array_diff(array_keys($this->sources), $rows->keys()->all());
+
+            if ($missing !== []) {
+                throw new LogicException('Version tracking is not installed for: '.implode(', ', $missing).'. Run cache-until-changed:install-triggers.');
+            }
+
+            return collect(array_keys($this->sources))
+                ->map(fn (string $table): array => [
+                    'n' => $rows[$table]->version,
+                    'm' => $rows[$table]->changed_at,
+                ])
+                ->all();
+        }
         $union = null;
         $index = 0;
 

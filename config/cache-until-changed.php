@@ -38,4 +38,10 @@ return [
 
     'prefix' => 'cache-until-changed',
 
+    /*
+    | Tables configured for database-trigger version tracking. This list is
+    | used by cache-until-changed:install-triggers when no tables are passed.
+    */
+    'versioned_tables' => [],
+
 ];

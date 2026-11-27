@@ -208,6 +208,74 @@ class RememberTest extends TestCase
         $this->assertSame(0, $other->key('two')->fingerprint()->tables[0]['n']);
     }
 
+    public function test_versioned_tracking_detects_inserts_updates_and_deletes(): void
+    {
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits']])->assertExitCode(0);
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits']])->assertExitCode(0);
+        $pending = CacheUntilChanged::watch('visits')->scope('team_id', 1)->key('versioned-visits', 1)->versioned();
+
+        $this->assertSame(1, $pending->remember(function (): int {
+            $this->calls++;
+
+            return DB::table('visits')->where('team_id', 1)->count();
+        }));
+
+        DB::table('visits')->insert(['team_id' => 1, 'created_at' => now(), 'updated_at' => now()]);
+        $this->assertSame(2, $pending->remember(function (): int {
+            $this->calls++;
+
+            return DB::table('visits')->where('team_id', 1)->count();
+        }));
+
+        $beforeBulkUpdate = DB::table('cache_until_changed_versions')->where('table_name', 'visits')->value('version');
+        $affectedRows = DB::table('visits')->where('team_id', 1)->count();
+        DB::table('visits')->where('team_id', 1)->update(['updated_at' => now()]);
+        $afterBulkUpdate = DB::table('cache_until_changed_versions')->where('table_name', 'visits')->value('version');
+        $this->assertSame($beforeBulkUpdate + $affectedRows, $afterBulkUpdate);
+        $pending->remember(function (): int {
+            $this->calls++;
+
+            return DB::table('visits')->where('team_id', 1)->count();
+        });
+
+        $beforeRapidWrites = DB::table('cache_until_changed_versions')->where('table_name', 'visits')->value('version');
+        DB::table('visits')->where('team_id', 1)->update(['changed_at' => now()]);
+        DB::table('visits')->where('team_id', 1)->update(['updated_at' => now()]);
+        $afterRapidWrites = DB::table('cache_until_changed_versions')->where('table_name', 'visits')->value('version');
+        $this->assertSame($beforeRapidWrites + (2 * $affectedRows), $afterRapidWrites);
+
+        DB::table('visits')->where('team_id', 1)->delete();
+        $this->assertSame(0, $pending->remember(function (): int {
+            $this->calls++;
+
+            return DB::table('visits')->where('team_id', 1)->count();
+        }));
+
+        $this->assertSame(4, $this->calls);
+    }
+
+    public function test_versioned_tracking_uses_one_small_lookup_for_all_tables(): void
+    {
+        $this->artisan('cache-until-changed:install-triggers', ['tables' => ['visits', 'people']])->assertExitCode(0);
+        $pending = CacheUntilChanged::watch('visits', 'people')->key('versioned-multi')->versioned();
+
+        DB::enableQueryLog();
+        $pending->fingerprint();
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(1, $queries);
+        $this->assertStringContainsString('cache_until_changed_versions', $queries[0]['query']);
+    }
+
+    public function test_versioned_tracking_requires_every_table_to_be_registered(): void
+    {
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Version tracking is not installed for: visits');
+
+        CacheUntilChanged::watch('visits')->key('missing-version')->versioned()->fingerprint();
+    }
+
     public function test_it_needs_a_key_and_a_table(): void
     {
         $this->expectException(LogicException::class);

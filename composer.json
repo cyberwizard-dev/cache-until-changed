@@ -1,6 +1,6 @@
 {
     "name": "cyberwizard/cache-until-changed",
-    "description": "Cache expensive Laravel results until the rows behind them change, using a cheap per-table fingerprint. Octane safe.",
+    "description": "Cache expensive Laravel results until their dependencies change, with aggregate or trigger-maintained version fingerprints. Octane safe.",
     "keywords": ["laravel", "cache", "invalidation", "fingerprint", "octane"],
     "license": "MIT",
     "type": "library",

@@ -41,5 +41,11 @@ abstract class TestCase extends Orchestra
             $table->timestamp('changed_at')->nullable();
             $table->timestamps();
         });
+
+        Schema::create('cache_until_changed_versions', function (Blueprint $table): void {
+            $table->string('table_name', 190)->primary();
+            $table->unsignedBigInteger('version')->default(0);
+            $table->timestamp('changed_at', 6)->nullable();
+        });
     }
 }

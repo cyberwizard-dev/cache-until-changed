@@ -1,17 +1,28 @@
 # Cache Until Changed
 
-Cache an expensive Laravel result **until the rows behind it change**, with no
-model events, observers or cache tags to maintain.
+Cache expensive Laravel results until the database rows they depend on change. The package supports two fingerprint strategies: a portable aggregate strategy and a fast, database-triggered version strategy.
 
-Before serving a cached value, one aggregate query reads each watched table's
-row count and latest `updated_at`. Those figures go into the cache key, so:
+- No Eloquent observers or model events are required.
+- Query-builder writes, raw SQL, bulk updates, imports and writes from other applications can invalidate results.
+- Immutable builders are safe to reuse in Laravel Octane workers.
+- Existing installations keep the aggregate strategy unless `versioned()` is explicitly enabled.
 
-- an **insert** or **delete** changes a count,
-- an **update** or **soft delete** moves `updated_at`,
+## Requirements
 
-and the next read recomputes. Writes made with the query builder, raw SQL,
-imports or another app sharing the database are all picked up, because nothing
-depends on Eloquent events firing.
+- PHP 8.2+
+- Laravel 11, 12 or 13
+- MySQL/MariaDB or SQLite for trigger-based version tracking
+
+## Installation
+
+```bash
+composer require cyberwizard/cache-until-changed
+php artisan vendor:publish --tag=cache-until-changed-config
+```
+
+The config publish is optional. The package works with its defaults without publishing it.
+
+## Basic usage
 
 ```php
 use Cyberwizard\CacheUntilChanged\Facades\CacheUntilChanged;
@@ -19,31 +30,87 @@ use Cyberwizard\CacheUntilChanged\Facades\CacheUntilChanged;
 $report = CacheUntilChanged::watch('attendance', 'leave', 'shifts')
     ->scope('business_id', $businessId)
     ->key('monthly-report', $businessId, $month, $year, $filters)
+    ->ttl(now()->addDay())
     ->remember(fn () => $this->buildReport($businessId, $month, $year, $filters));
 ```
 
-## Installation
+The callback runs when no matching cached result exists or when the watched fingerprint changes. The result is then cached against that fingerprint.
+
+## Fingerprint strategies
+
+### Aggregate strategy (default)
+
+The default strategy runs one `UNION ALL` query with a `COUNT(*)` and `MAX(updated_at)` aggregate for each watched table. Inserts and deletes change the count; updates and soft deletes change the timestamp.
+
+This strategy requires no migration or database triggers. Its cost grows with the number of rows in the watched scope, so it is best for small and medium tables or infrequently checked results.
+
+### Version strategy (recommended for large or frequently checked tables)
+
+The version strategy replaces watched-table aggregates with one indexed lookup in a compact `cache_until_changed_versions` table. Database triggers increment a table version whenever a row is inserted, updated or deleted. The watched tables are not scanned during cache validation.
+
+Publish and run the migration:
 
 ```bash
-composer require cyberwizard/cache-until-changed
-php artisan vendor:publish --tag=cache-until-changed-config   # optional
+php artisan vendor:publish --tag=cache-until-changed-migrations
+php artisan migrate
 ```
 
-## Usage
+Install triggers for the tables used by versioned cache definitions:
 
-### Watching tables
+```bash
+php artisan cache-until-changed:install-triggers attendance leave shifts
+```
+
+Alternatively, set `versioned_tables` in `config/cache-until-changed.php` and run the command without table arguments:
 
 ```php
-CacheUntilChanged::watch('attendance', 'leave')            // uses config('cache-until-changed.column')
-CacheUntilChanged::watch(['events' => 'modified_at'])      // a table with its own column
+'versioned_tables' => [
+    'attendance',
+    'leave',
+    'shifts',
+],
 ```
 
-`scope()` adds `where($column, $value)` to every table passed to `watch()`.
+Opt in on each cache definition:
 
-### Tables that need a join
+```php
+$report = CacheUntilChanged::watch('attendance', 'leave', 'shifts')
+    ->scope('business_id', $businessId)
+    ->key('monthly-report', $businessId, $month, $year, $filters)
+    ->versioned()
+    ->ttl(now()->addDay())
+    ->remember(fn () => $this->buildReport($businessId, $month, $year, $filters));
+```
 
-When a table does not carry the scope column, give it its own query. The
-closure receives a query on that table and the scope value:
+**Important behaviour and trade-offs:**
+
+- Version counters are table-wide. A write for one business invalidates cached results watching that table for every business. Cache result keys remain separate, so tenant data is not shared; invalidation is simply broader than necessary.
+- Triggers run for every affected row. A bulk update affecting 10,000 rows increments the version 10,000 times. This preserves correctness even when multiple statements execute within the same timestamp precision. The trigger adds write-side work and a small amount of contention on the version row for heavily written tables.
+- Trigger changes participate in the same database transaction as the original write. A rollback also rolls back the version increment.
+- Install triggers on the same database connection used by the versioned cache definition. The Artisan command uses the application's default connection.
+- The installer supports MySQL/MariaDB and SQLite. Other drivers can continue using the aggregate strategy.
+- Re-running the installer safely replaces the package's triggers for the selected tables.
+- Do not drop or truncate the version table while versioned caches are in use. If it is rebuilt, reinstall triggers and allow existing result entries to expire or clear the relevant cache store.
+
+## Watching tables
+
+Use the configured timestamp column:
+
+```php
+CacheUntilChanged::watch('attendance', 'leave');
+```
+
+Override the timestamp column for a table:
+
+```php
+CacheUntilChanged::watch(['events' => 'modified_at']);
+```
+
+`scope()` adds `where($column, $value)` to every table passed to `watch()`. The scope column should be indexed for the aggregate strategy.
+
+## Tables that need a join
+
+Use `watchQuery()` when the table does not contain the scope column:
 
 ```php
 CacheUntilChanged::watchQuery('users', fn ($query, $businessId) => $query
@@ -52,69 +119,54 @@ CacheUntilChanged::watchQuery('users', fn ($query, $businessId) => $query
     ->watch('attendance', 'business_user')
     ->scope('business_id', $businessId)
     ->key('employees', $filters)
-    ->remember(fn () => ...);
+    ->remember(fn () => $this->buildEmployeeList($businessId, $filters));
 ```
 
-The column for a query source is qualified with its table (`users.updated_at`).
+The query closure receives a query builder for the named table and the scope value. The scope is not automatically applied to a `watchQuery()` source. The timestamp column is qualified with the source table unless explicitly overridden.
 
-### Keys
+With `versioned()`, triggers track the named tables themselves. The query closure is not run for version validation, and a change anywhere in each watched table invalidates the result.
 
-`key($name, ...$parts)` names the result. Every part (filters, page, user,
-today's date for figures that run to today) is part of the key, so each
-combination is cached separately.
+## Cache keys
 
-### Options
+`key($name, ...$parts)` identifies the result. Include every input that changes the callback result, such as tenant, user, filters, pagination, reporting period and the current date for date-relative calculations.
+
+## Options
 
 | Method | Purpose |
 | --- | --- |
-| `ttl($seconds\|DateInterval\|DateTime)` | Upper bound on how long a result is kept. Results are replaced as soon as rows change; this only reclaims space. |
-| `store('redis')` | Cache store to use. |
-| `connection('mysql')` | Database connection for the fingerprint query. |
-| `grace(1)` | Writes this recent bypass the cache (see below). |
-| `withoutOverlapping(10)` | One request computes a missing result while concurrent ones wait, instead of all computing it. Needs a store with locks. |
-| `checkEvery(5)` | Reuse a fingerprint for this many seconds instead of querying it on every read. A change can take up to this long to show. Use it for results read many times a second. |
-| `fingerprint()` | The `Fingerprint` (hash, per-table figures, latest change), for ETags or your own checks. |
+| `ttl($seconds)` | Upper bound on result lifetime; also reclaims old entries after fingerprints change. Accepts seconds, a `DateInterval` or a date/time value. |
+| `store('redis')` | Cache store for result and fingerprint entries. |
+| `connection('mysql')` | Database connection used to read fingerprints. |
+| `grace(1)` | Bypass storing/serving a result when the latest detected change is within this many seconds. |
+| `withoutOverlapping(10)` | Use a cache lock so one request computes a missing result while concurrent requests wait. Requires a lock-capable cache store. |
+| `checkEvery(5)` | Reuse a fingerprint for this many seconds. A database change can take up to this long to be detected. |
+| `versioned()` | Use the trigger-maintained version table instead of watched-table aggregates. Requires the migration and triggers. |
+| `fingerprint()` | Return the `Fingerprint` value (hash, per-table values and latest change) without reading or writing the result cache. |
 
-### The same-second write
-
-`MAX(updated_at)` has one-second resolution on most columns. A write later in
-the same second as the previous one would not change it, so a result cached in
-that second could miss it. Any write within `grace_seconds` of now therefore
-bypasses the cache, and the result is not stored.
-
-`null` and `false` results are cached like any other value.
+`null` and `false` callback results are cached like other values.
 
 ## Laravel Octane
 
-The package is built to run under Octane without leaking state between
-requests:
+The package is designed to avoid request state leaking between Octane requests:
 
-- The `CacheUntilChanged` singleton has no properties. Every call starts a
-  new builder.
-- Builders are immutable. Each method returns a copy, so a builder kept in a
-  property or a static and reused across requests is never changed by a later
-  request's `scope()` or `key()`.
-- The cache, database and config are resolved from the current container when
-  the result is read, never captured at boot. Each request uses its own
-  sandbox's instances, including config changes made during that request.
+- The registered `CacheUntilChanged` singleton has no mutable properties.
+- Builders are immutable; each method returns a new builder.
+- Cache, database and configuration services are resolved when the result is read, not captured when the singleton is created.
 
-Octane already discards controller instances after each request, so the
-risk is in singletons and statics: keep per-request values out of them, and
-pass the builder's inputs (scope, key parts) at the call site.
+Keep request-specific scope and key values at the call site rather than storing them in long-lived singletons or static properties.
 
-## How much it costs
+## Performance guidance
 
-One `UNION ALL` query, one aggregate per watched table, using your indexes on
-the scope column. Index `(scope_column, updated_at)` on large tables to keep it
-cheap.
+| Workload | Suggested strategy |
+| --- | --- |
+| Small tables and occasional reads | Default aggregate strategy |
+| Large tables or frequent polling | `versioned()` |
+| Frequently repeated reads where a short delay is acceptable | Add `checkEvery(5)` |
+| Expensive concurrent cache misses | Add `withoutOverlapping(10)` |
 
-On a large table, `COUNT(*)` still visits every row in the scope, so the
-fingerprint grows with history (about 24 ms for 33,000 rows on MySQL). For
-results that are polled, add `checkEvery(5)`: the fingerprint is then queried
-at most once every 5 seconds per scope, however many requests arrive.
+The aggregate strategy's `COUNT(*)` can visit every row in the selected scope. Index the scope column and timestamp column together where the database query plan benefits from it, for example `(business_id, updated_at)`.
 
-Old entries are never read again once their fingerprint changes, and expire
-after the TTL.
+The version strategy performs one indexed lookup for all watched tables and does not scan their rows. Its trade-off is additional write work and table-wide invalidation. Benchmark both strategies against your application's read/write pattern before enabling version tracking on extremely write-heavy tables.
 
 ## Testing
 
