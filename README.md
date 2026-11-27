@@ -48,10 +48,9 @@ This strategy requires no migration or database triggers. Its cost grows with th
 
 The version strategy replaces watched-table aggregates with one indexed lookup in a compact `cache_until_changed_versions` table. Database triggers increment a table version whenever a row is inserted, updated or deleted. The watched tables are not scanned during cache validation.
 
-Publish and run the migration:
+Run the migration (migrations load automatically, or you can publish them if you want to customize them):
 
 ```bash
-php artisan vendor:publish --tag=cache-until-changed-migrations
 php artisan migrate
 ```
 
