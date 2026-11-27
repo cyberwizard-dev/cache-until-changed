@@ -177,7 +177,7 @@ Keep request-specific scope and key values at the call site rather than storing 
 
 The aggregate strategy's `COUNT(*)` can visit every row in the selected scope. Index the scope column and timestamp column together where the database query plan benefits from it, for example `(business_id, updated_at)`.
 
-The version strategy performs one indexed lookup for all watched tables and does not scan their rows. Global counters retain table-wide invalidation; scoped counters avoid cross-tenant invalidation when the installed scope columns match the cache definition. Triggers add write-side work and a small amount of contention on the relevant global and scoped version rows. Benchmark both strategies against your application's read/write pattern before enabling version tracking on extremely write-heavy tables.
+The version strategy validates all watched tables with one indexed lookup that retrieves the required global counters, matching scoped counters and installed scope definitions together; it does not scan the watched rows or issue a separate version query per table. For a scoped cache, tables with matching scoped triggers use tenant-isolated counters, while tables without matching scoped triggers safely use their global counters. This supports mixed dependencies such as tenant-owned attendance records plus shared users or settings tables. Global counters retain table-wide invalidation. Triggers add write-side work and a small amount of contention on the relevant global and scoped version rows. Benchmark both strategies against your application's read/write pattern before enabling version tracking on extremely write-heavy tables.
 
 ## Testing
 
