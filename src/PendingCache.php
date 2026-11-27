@@ -28,7 +28,7 @@ final class PendingCache
 
     /**
      * @param  array<string, array{column: ?string, query: ?Closure}>  $sources
-     * @param  array{0: string, 1: mixed}|null  $scope
+     * @param  array<string, mixed>|null  $scope
      * @param  array{0: string, 1: list<mixed>}|null  $key
      */
     public function __construct(
@@ -78,9 +78,27 @@ final class PendingCache
     /**
      * Limits every table passed to watch() to rows where $column = $value.
      */
-    public function scope(string $column, mixed $value): self
+    public function scope(string|array $column, mixed $value = null): self
     {
-        return $this->with(scope: [$column, $value]);
+        $scopes = is_array($column) ? $column : [$column => $value];
+
+        if ($scopes === []) {
+            throw new LogicException('At least one scope column is required.');
+        }
+
+        foreach ($scopes as $name => $scopeValue) {
+            if (! is_string($name) || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name)) {
+                throw new LogicException('Scope columns must be valid column names.');
+            }
+
+            if (! is_string($scopeValue) && ! is_int($scopeValue) && ! is_bool($scopeValue) && $scopeValue !== null) {
+                throw new LogicException('Scope values must be strings, integers, booleans or null.');
+            }
+        }
+
+        ksort($scopes);
+
+        return $this->with(scope: $scopes);
     }
 
     /**
@@ -167,22 +185,37 @@ final class PendingCache
         $db = $this->db();
 
         if ($this->versioned) {
+            $scopeKey = $this->scope === null ? '*' : $this->scopeKey();
+            $scopeDefinitionKey = $this->scope === null ? null : $this->scopeDefinitionKey();
+            $scopeKeys = $this->scope === null ? ['*'] : ['*', $scopeKey, $scopeDefinitionKey];
             $rows = $db->table('cache_until_changed_versions')
                 ->whereIn('table_name', array_keys($this->sources))
-                ->get(['table_name', 'version', 'changed_at'])
-                ->keyBy('table_name');
+                ->whereIn('scope_key', $scopeKeys)
+                ->get(['table_name', 'scope_key', 'version', 'changed_at'])
+                ->keyBy(fn (object $row): string => $row->table_name.'|'.$row->scope_key);
 
-            $missing = array_diff(array_keys($this->sources), $rows->keys()->all());
+            $missing = array_filter(array_keys($this->sources), function (string $table) use ($rows, $scopeDefinitionKey): bool {
+                $source = $this->sources[$table];
+
+                return ! $rows->has($table.'|*') || ($scopeDefinitionKey !== null && $source['query'] === null && ! $rows->has($table.'|'.$scopeDefinitionKey));
+            });
 
             if ($missing !== []) {
-                throw new LogicException('Version tracking is not installed for: '.implode(', ', $missing).'. Run cache-until-changed:install-triggers.');
+                $target = $this->scope === null ? 'global' : 'scoped';
+
+                throw new LogicException(ucfirst($target).' version tracking is not installed for: '.implode(', ', $missing).'. Run cache-until-changed:install-triggers with matching --scope columns.');
             }
 
             return collect(array_keys($this->sources))
-                ->map(fn (string $table): array => [
-                    'n' => $rows[$table]->version,
-                    'm' => $rows[$table]->changed_at,
-                ])
+                ->map(function (string $table) use ($rows, $scopeKey): array {
+                    $tableScopeKey = $this->scope === null || $this->sources[$table]['query'] !== null ? '*' : $scopeKey;
+                    $row = $rows->get($table.'|'.$tableScopeKey);
+
+                    return [
+                        'n' => $row?->version ?? 0,
+                        'm' => $row?->changed_at,
+                    ];
+                })
                 ->all();
         }
         $union = null;
@@ -192,9 +225,11 @@ final class PendingCache
             $query = $db->table($table);
 
             if ($source['query'] !== null) {
-                $query = ($source['query'])($query, $this->scope[1] ?? null) ?? $query;
+                $query = ($source['query'])($query, $this->scopeValue()) ?? $query;
             } elseif ($this->scope !== null) {
-                $query->where($this->scope[0], $this->scope[1]);
+                foreach ($this->scope as $column => $value) {
+                    $query->where($column, $value);
+                }
             }
 
             $column = $source['column'] ?? ($source['query'] !== null ? $table.'.' : '').$this->config('column', 'updated_at');
@@ -216,6 +251,43 @@ final class PendingCache
      * part of the key: two results watching the same table through different
      * queries never share a fingerprint.
      */
+    private function scopeValue(): mixed
+    {
+        if ($this->scope === null) {
+            return null;
+        }
+
+        return count($this->scope) === 1 ? array_values($this->scope)[0] : $this->scope;
+    }
+
+    private function scopeDefinitionKey(): string
+    {
+        $raw = collect($this->scope)->keys()->map(fn (string $column): string => strlen($column).':'.$column)->implode('');
+
+        return '@scope:'.strtoupper(bin2hex($raw));
+    }
+
+    private function scopeKey(): string
+    {
+        $raw = collect($this->scope)->map(function (mixed $value, string $column): string {
+            $columnPart = strlen($column).':'.$column;
+
+            if ($value === null) {
+                return $columnPart.'-1:';
+            }
+
+            $value = is_bool($value) ? ($value ? '1' : '0') : (string) $value;
+
+            return $columnPart.strlen($value).':'.$value;
+        })->implode('');
+
+        if (strlen($raw) > 256) {
+            throw new LogicException('The combined scope key cannot exceed 256 bytes.');
+        }
+
+        return strtoupper(bin2hex($raw));
+    }
+
     private function fingerprintKey(): string
     {
         $sources = array_map(fn (array $source): array => [$source['column'], $source['query'] !== null], $this->sources);

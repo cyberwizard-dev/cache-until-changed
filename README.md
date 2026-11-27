@@ -46,7 +46,7 @@ This strategy requires no migration or database triggers. Its cost grows with th
 
 ### Version strategy (recommended for large or frequently checked tables)
 
-The version strategy replaces watched-table aggregates with one indexed lookup in a compact `cache_until_changed_versions` table. Database triggers increment a table version whenever a row is inserted, updated or deleted. The watched tables are not scanned during cache validation.
+The version strategy replaces watched-table aggregates with one indexed lookup in a compact `cache_until_changed_versions` table. Database triggers increment a global table version whenever a row is inserted, updated or deleted. The watched tables are not scanned during cache validation. Scoped version counters can additionally isolate changes by tenant, organisation, branch or another application-defined dimension.
 
 Run the migration (migrations load automatically, or you can publish them if you want to customize them):
 
@@ -58,6 +58,9 @@ Install triggers for the tables used by versioned cache definitions:
 
 ```bash
 php artisan cache-until-changed:install-triggers attendance leave shifts
+
+# Install global + business-scoped counters
+php artisan cache-until-changed:install-triggers activity_logs attendance kiosk_devices settings --scope=business_id
 ```
 
 Alternatively, set `versioned_tables` in `config/cache-until-changed.php` and run the command without table arguments:
@@ -67,6 +70,12 @@ Alternatively, set `versioned_tables` in `config/cache-until-changed.php` and ru
     'attendance',
     'leave',
     'shifts',
+],
+'scoped_tables' => [
+    'activity_logs' => ['business_id'],
+    'attendance' => ['business_id'],
+    'kiosk_devices' => ['business_id'],
+    'settings' => ['business_id'],
 ],
 ```
 
@@ -83,12 +92,14 @@ $report = CacheUntilChanged::watch('attendance', 'leave', 'shifts')
 
 **Important behaviour and trade-offs:**
 
-- Version counters are table-wide. A write for one business invalidates cached results watching that table for every business. Cache result keys remain separate, so tenant data is not shared; invalidation is simply broader than necessary.
+- Global version counters remain table-wide for backward compatibility. Scoped counters are isolated by the scope columns and values supplied to `scope()`.
+- To install scoped counters, pass the same scope columns to the installer for every selected table, or configure them under `scoped_tables`. For example, `--scope=tenant_id,branch_id` installs a compound scope. The installer creates both global and scoped counters, so existing global consumers continue to work.
+- The installer seeds scope counters for existing distinct scope combinations. New combinations are created automatically by triggers.
 - Triggers run for every affected row. A bulk update affecting 10,000 rows increments the version 10,000 times. This preserves correctness even when multiple statements execute within the same timestamp precision. The trigger adds write-side work and a small amount of contention on the version row for heavily written tables.
-- Trigger changes participate in the same database transaction as the original write. A rollback also rolls back the version increment.
+- Trigger changes participate in the same database transaction as the original write. A rollback also rolls back the version increment. Updates that move a row between scope combinations increment both the old and new scope counters.
 - Install triggers on the same database connection used by the versioned cache definition. The Artisan command uses the application's default connection.
 - The installer supports MySQL/MariaDB and SQLite. Other drivers can continue using the aggregate strategy.
-- Re-running the installer safely replaces the package's triggers for the selected tables.
+- Re-running the installer with the same scope definition safely replaces the package's triggers. Changing a table's installed scope columns requires clearing its scoped version/cache data before reinstalling; the command refuses a mismatched definition rather than silently leaving stale scoped caches.
 - Do not drop or truncate the version table while versioned caches are in use. If it is rebuilt, reinstall triggers and allow existing result entries to expire or clear the relevant cache store.
 
 ## Watching tables
@@ -105,7 +116,7 @@ Override the timestamp column for a table:
 CacheUntilChanged::watch(['events' => 'modified_at']);
 ```
 
-`scope()` adds `where($column, $value)` to every table passed to `watch()`. The scope column should be indexed for the aggregate strategy.
+`scope()` adds one or more `where($column, $value)` constraints to every table passed to `watch()`. Pass a single column/value pair or an associative array for compound scopes. The scope columns should be indexed for the aggregate strategy. For versioned tracking, install triggers for the same scope columns, for example `php artisan cache-until-changed:install-triggers activity_logs --scope=business_id`. Scope values must be strings, integers, booleans or null. Use the same scalar representation as the corresponding database column. The encoded combination of scope columns and values must fit within 256 bytes.
 
 ## Tables that need a join
 
@@ -121,9 +132,9 @@ CacheUntilChanged::watchQuery('users', fn ($query, $businessId) => $query
     ->remember(fn () => $this->buildEmployeeList($businessId, $filters));
 ```
 
-The query closure receives a query builder for the named table and the scope value. The scope is not automatically applied to a `watchQuery()` source. The timestamp column is qualified with the source table unless explicitly overridden.
+The query closure receives a query builder for the named table and the scope value. For compound scopes it receives an associative array of column/value pairs. The scope is not automatically applied to a `watchQuery()` source. The timestamp column is qualified with the source table unless explicitly overridden.
 
-With `versioned()`, triggers track the named tables themselves. The query closure is not run for version validation, and a change anywhere in each watched table invalidates the result.
+With `versioned()`, triggers track the named tables themselves. The query closure is not run for version validation. Without `scope()`, changes anywhere in each watched table invalidate the result. With `scope()`, ordinary watched tables use matching scoped counters. A `watchQuery()` source remains globally versioned because its join predicate cannot be inferred by database triggers; install global triggers for that source and scoped triggers for the directly scoped tables.
 
 ## Cache keys
 
@@ -139,7 +150,8 @@ With `versioned()`, triggers track the named tables themselves. The query closur
 | `grace(1)` | Bypass storing/serving a result when the latest detected change is within this many seconds. |
 | `withoutOverlapping(10)` | Use a cache lock so one request computes a missing result while concurrent requests wait. Requires a lock-capable cache store. |
 | `checkEvery(5)` | Reuse a fingerprint for this many seconds. A database change can take up to this long to be detected. |
-| `versioned()` | Use the trigger-maintained version table instead of watched-table aggregates. Requires the migration and triggers. |
+| `versioned()` | Use the trigger-maintained version table instead of watched-table aggregates. Requires the migration and triggers. Respects `scope()` when matching scoped triggers are installed. |
+| `scope('tenant_id', $id)` | Isolate fingerprints to a scope. Accepts one column/value pair or an associative array of multiple columns. |
 | `fingerprint()` | Return the `Fingerprint` value (hash, per-table values and latest change) without reading or writing the result cache. |
 
 `null` and `false` callback results are cached like other values.
@@ -165,7 +177,7 @@ Keep request-specific scope and key values at the call site rather than storing 
 
 The aggregate strategy's `COUNT(*)` can visit every row in the selected scope. Index the scope column and timestamp column together where the database query plan benefits from it, for example `(business_id, updated_at)`.
 
-The version strategy performs one indexed lookup for all watched tables and does not scan their rows. Its trade-off is additional write work and table-wide invalidation. Benchmark both strategies against your application's read/write pattern before enabling version tracking on extremely write-heavy tables.
+The version strategy performs one indexed lookup for all watched tables and does not scan their rows. Global counters retain table-wide invalidation; scoped counters avoid cross-tenant invalidation when the installed scope columns match the cache definition. Triggers add write-side work and a small amount of contention on the relevant global and scoped version rows. Benchmark both strategies against your application's read/write pattern before enabling version tracking on extremely write-heavy tables.
 
 ## Testing
 

@@ -44,4 +44,11 @@ return [
     */
     'versioned_tables' => [],
 
+    /*
+    | Scope columns to install alongside global version counters. Each table
+    | may track one or more columns; cache definitions pass matching values
+    | with scope(). The installer can override these with --scope=.
+    */
+    'scoped_tables' => [],
+
 ];

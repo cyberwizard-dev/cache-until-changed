@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0] - 2026-11-27
+
+- Added scoped version counters for tenant and compound-scope cache invalidation.
+- Added trigger support for scoped inserts, updates, deletes and rows moving between scopes.
+- Preserved global version counters for backward compatibility.
+- Added an upgrade migration for existing version tables and expanded scoped-version tests.
+
 ## [1.2.0] - 2026-11-27
 
 - Added opt-in `versioned()` fingerprints backed by database-maintained table versions.
